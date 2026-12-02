@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.CodeEditor" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#89B4FA</item>
+        <item name="colorOnPrimary">#11111B</item>
+        <item name="android:statusBarColor">#181825</item>
+        <item name="android:windowBackground">#1E1E2E</item>
+    </style>
+</resources>

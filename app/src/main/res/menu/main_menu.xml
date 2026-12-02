@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+    <item
+        android:id="@+id/action_save"
+        android:icon="@drawable/ic_save"
+        android:title="Simpan"
+        app:showAsAction="always" />
+    <item
+        android:id="@+id/action_run"
+        android:icon="@drawable/ic_play"
+        android:title="Jalankan"
+        app:showAsAction="always" />
+    <item
+        android:id="@+id/action_save_all"
+        android:title="Simpan semua"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_new_file"
+        android:title="File baru (root project)"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_new_folder"
+        android:title="Folder baru (root project)"
+        app:showAsAction="never" />
+</menu>
