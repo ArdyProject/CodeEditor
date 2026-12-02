@@ -21,6 +21,7 @@ class EditorTab(var file: File) {
     var version: Int = 0
     var readOnly: Boolean = false
     var blobs: List<String> = emptyList()
+    val history: UndoHistory = UndoHistory()
     var view: com.example.codeeditor.databinding.ItemTabBinding? = null
     var tabRef: com.google.android.material.tabs.TabLayout.Tab? = null
 }

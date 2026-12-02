@@ -49,6 +49,7 @@ class MainActivity : AppCompatActivity() {
         private const val MAX_LINE = 10_000
         private const val CONTEXT_LINES = 40
         private const val MAX_WINDOW_CHARS = 80_000
+        private const val FULL_DOC_MAX = 60_000
     }
 
     private lateinit var b: ActivityMainBinding
@@ -59,6 +60,10 @@ class MainActivity : AppCompatActivity() {
     private var projectRoot: File? = null
     private var loading = false
     private var autosave = true
+    private var applyingHistory = false
+    private var pendStart = 0
+    private var pendOld = ""
+    private var pendNew = ""
 
     private val handler = Handler(Looper.getMainLooper())
     private val highlightRunnable = Runnable { highlight() }
@@ -112,6 +117,14 @@ class MainActivity : AppCompatActivity() {
                     runCurrent()
                     true
                 }
+                R.id.action_undo -> {
+                    doUndo()
+                    true
+                }
+                R.id.action_redo -> {
+                    doRedo()
+                    true
+                }
                 R.id.action_save_all -> {
                     saveAll()
                     true
@@ -154,18 +167,30 @@ class MainActivity : AppCompatActivity() {
         })
 
         b.editor.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {
+                if (loading || applyingHistory) return
+                if (current?.readOnly == true) return
+                pendStart = start
+                pendOld = if (s != null && count > 0) s.subSequence(start, start + count).toString() else ""
+            }
+
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                if (loading || applyingHistory) return
+                pendNew = if (s != null && count > 0) s.subSequence(start, start + count).toString() else ""
+            }
+
             override fun afterTextChanged(s: Editable?) {
                 if (loading) return
                 val t = current ?: return
                 if (t.readOnly) return
+                if (!applyingHistory) t.history.record(pendStart, pendOld, pendNew)
                 t.version++
                 highlightGen.incrementAndGet()
                 if (!t.modified) {
                     t.modified = true
                     updateTabTitle(t)
                 }
+                updateUndoRedoState()
                 scheduleHighlight(200)
                 if (autosave) {
                     handler.removeCallbacks(autosaveRunnable)
@@ -176,7 +201,7 @@ class MainActivity : AppCompatActivity() {
 
         // Highlight hanya untuk bagian yang terlihat di layar
         b.editor.setOnScrollChangeListener { _, _, _, _, _ ->
-            if (!loading) scheduleHighlight(100)
+            if (!loading && b.editor.length() > FULL_DOC_MAX) scheduleHighlight(100)
         }
 
         b.btnOpenFolder.setOnClickListener { requestStorageThenPick() }
@@ -184,6 +209,7 @@ class MainActivity : AppCompatActivity() {
         autosave = prefs.getBoolean("autosave", true)
         b.toolbar.menu.findItem(R.id.action_autosave)?.isChecked = autosave
         updateRunVisibility()
+        updateUndoRedoState()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -398,6 +424,7 @@ class MainActivity : AppCompatActivity() {
         b.toolbar.title = tab?.file?.name ?: "Code Editor"
         b.toolbar.subtitle = if (tab != null && tab.readOnly) "Mode baca-saja" else null
         updateRunVisibility()
+        updateUndoRedoState()
         if (tab == null) {
             b.editor.visibility = View.GONE
             b.symbolScroll.visibility = View.GONE
@@ -528,25 +555,31 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val gen = highlightGen.incrementAndGet()
-        val top = ed.scrollY
-        val bottom = top + ed.height
-        val lines = l.lineCount
-        val first = maxOf(l.getLineForVertical(top) - CONTEXT_LINES, 0)
-        val last = minOf(l.getLineForVertical(bottom) + CONTEXT_LINES, lines - 1)
-        val ws = l.getLineStart(first)
-        val we = minOf(l.getLineEnd(last), ed.text.length)
-        if (we <= ws || we - ws > MAX_WINDOW_CHARS) {
-            Highlighter.clear(ed.text)
-            return
+        val total = ed.text.length
+        var ws = 0
+        var we = total
+        if (total > FULL_DOC_MAX) {
+            val top = ed.scrollY
+            val bottom = top + ed.height
+            val lines = l.lineCount
+            val first = maxOf(l.getLineForVertical(top) - CONTEXT_LINES, 0)
+            val last = minOf(l.getLineForVertical(bottom) + CONTEXT_LINES, lines - 1)
+            ws = l.getLineStart(first)
+            we = minOf(l.getLineEnd(last), total)
+            if (we <= ws || we - ws > MAX_WINDOW_CHARS) {
+                Highlighter.clear(ed.text)
+                return
+            }
         }
+        val offset = ws
         val ext = t.file.extension.lowercase()
         val chunk = ed.text.subSequence(ws, we).toString()
         highlightExecutor.execute {
             val spans = Highlighter.compute(chunk, ext) { highlightGen.get() != gen }
             if (spans != null) {
                 for (s in spans) {
-                    s[0] += ws
-                    s[1] += ws
+                    s[0] += offset
+                    s[1] += offset
                 }
                 runOnUiThread {
                     if (!isFinishing && gen == highlightGen.get()) {
@@ -555,6 +588,50 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    // ---------- Undo / Redo ----------
+
+    private fun doUndo() {
+        val t = current ?: return
+        if (t.readOnly) return
+        val ed = t.history.popUndo() ?: return
+        applyEdit(ed.start, ed.new.length, ed.old)
+    }
+
+    private fun doRedo() {
+        val t = current ?: return
+        if (t.readOnly) return
+        val ed = t.history.popRedo() ?: return
+        applyEdit(ed.start, ed.old.length, ed.new)
+    }
+
+    private fun applyEdit(start: Int, removeLen: Int, insert: String) {
+        val e = b.editor.text
+        val s = start.coerceIn(0, e.length)
+        val end = (start + removeLen).coerceIn(s, e.length)
+        android.view.inputmethod.BaseInputConnection.removeComposingSpans(e)
+        applyingHistory = true
+        try {
+            e.replace(s, end, insert)
+        } finally {
+            applyingHistory = false
+        }
+        b.editor.setSelection((s + insert.length).coerceAtMost(e.length))
+        updateUndoRedoState()
+    }
+
+    private fun updateUndoRedoState() {
+        val t = current
+        val ro = t == null || t.readOnly
+        setMenuEnabled(R.id.action_undo, !ro && t != null && t.history.canUndo)
+        setMenuEnabled(R.id.action_redo, !ro && t != null && t.history.canRedo)
+    }
+
+    private fun setMenuEnabled(id: Int, on: Boolean) {
+        val item = b.toolbar.menu.findItem(id) ?: return
+        item.isEnabled = on
+        item.icon?.mutate()?.alpha = if (on) 255 else 70
     }
 
     // ---------- Run ----------
