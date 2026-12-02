@@ -16,6 +16,12 @@
         android:title="Simpan semua"
         app:showAsAction="never" />
     <item
+        android:id="@+id/action_autosave"
+        android:checkable="true"
+        android:checked="true"
+        android:title="Simpan otomatis"
+        app:showAsAction="never" />
+    <item
         android:id="@+id/action_new_file"
         android:title="File baru (root project)"
         app:showAsAction="never" />

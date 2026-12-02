@@ -33,6 +33,8 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.tabs.TabLayout
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : AppCompatActivity() {
 
@@ -46,6 +48,15 @@ class MainActivity : AppCompatActivity() {
 
     private val handler = Handler(Looper.getMainLooper())
     private val highlightRunnable = Runnable { highlight() }
+    private val autosaveRunnable = Runnable {
+        val t = current
+        if (t != null && t.modified) save(t)
+    }
+    private var autosave = true
+    private val highlightGen = AtomicInteger(0)
+    private val highlightExecutor = Executors.newSingleThreadExecutor { r -> Thread(null, r, "highlight", 8L * 1024 * 1024) }
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val highlightMax = 150_000
     private val prefs by lazy { getSharedPreferences("prefs", MODE_PRIVATE) }
 
     private val pickFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -69,8 +80,8 @@ class MainActivity : AppCompatActivity() {
 
         adapter = FileTreeAdapter(
             onFileClick = { f ->
-                openFile(f)
                 b.drawer.closeDrawer(GravityCompat.START)
+                openFile(f)
             },
             onLongClick = { f -> showFileMenu(f) }
         )
@@ -90,6 +101,13 @@ class MainActivity : AppCompatActivity() {
                 }
                 R.id.action_save_all -> {
                     saveAll()
+                    true
+                }
+                R.id.action_autosave -> {
+                    autosave = !autosave
+                    item.isChecked = autosave
+                    prefs.edit().putBoolean("autosave", autosave).apply()
+                    if (autosave) current?.let { if (it.modified) save(it) }
                     true
                 }
                 R.id.action_new_file -> {
@@ -127,13 +145,21 @@ class MainActivity : AppCompatActivity() {
                     t.modified = true
                     updateTabTitle(t)
                 }
+                highlightGen.incrementAndGet()
                 handler.removeCallbacks(highlightRunnable)
                 handler.postDelayed(highlightRunnable, 250)
+                if (autosave) {
+                    handler.removeCallbacks(autosaveRunnable)
+                    handler.postDelayed(autosaveRunnable, 1500)
+                }
             }
         })
 
         b.btnOpenFolder.setOnClickListener { requestStorageThenPick() }
         buildSymbolBar()
+        autosave = prefs.getBoolean("autosave", true)
+        b.toolbar.menu.findItem(R.id.action_autosave)?.isChecked = autosave
+        updateRunVisibility()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -156,6 +182,14 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         saveAll()
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        highlightGen.incrementAndGet()
+        highlightExecutor.shutdownNow()
+        ioExecutor.shutdownNow()
+        super.onDestroy()
     }
 
     // ---------- Izin & pemilihan folder ----------
@@ -235,17 +269,33 @@ class MainActivity : AppCompatActivity() {
             toast("File terlalu besar (maks 2 MB)")
             return
         }
-        val content = try {
-            file.readText()
-        } catch (e: Exception) {
-            toast("Gagal membuka file")
-            return
+        // baca file di thread terpisah supaya UI tidak hang
+        ioExecutor.execute {
+            val content = try {
+                file.readText()
+            } catch (e: Exception) {
+                null
+            }
+            runOnUiThread {
+                if (!isFinishing) {
+                    if (content == null) {
+                        toast("Gagal membuka file")
+                    } else if (content.indexOf('\u0000') >= 0) {
+                        toast("Ini bukan file teks")
+                    } else {
+                        addTab(file, content)
+                    }
+                }
+            }
         }
-        if (content.indexOf('\u0000') >= 0) {
-            toast("Ini bukan file teks")
-            return
-        }
+    }
 
+    private fun addTab(file: File, content: String) {
+        val existing = tabs.firstOrNull { it.file.path == file.path }
+        if (existing != null) {
+            existing.tabRef?.select()
+            return
+        }
         val tab = EditorTab(file)
         tab.text = content
         val tb = ItemTabBinding.inflate(layoutInflater)
@@ -264,9 +314,14 @@ class MainActivity : AppCompatActivity() {
         val old = current
         if (old != null && old !== tab && tabs.contains(old)) {
             old.text = b.editor.text.toString()
+            if (autosave && old.modified) save(old)
         }
         current = tab
+        handler.removeCallbacks(autosaveRunnable)
+        handler.removeCallbacks(highlightRunnable)
+        highlightGen.incrementAndGet()
         b.toolbar.title = tab?.file?.name ?: "Code Editor"
+        updateRunVisibility()
         if (tab == null) {
             b.editor.visibility = View.GONE
             b.symbolScroll.visibility = View.GONE
@@ -279,7 +334,14 @@ class MainActivity : AppCompatActivity() {
         loading = true
         b.editor.setText(tab.text)
         loading = false
+        if (tab.text.length > highlightMax) toast("File besar: syntax highlight dimatikan")
         highlight()
+    }
+
+    private fun updateRunVisibility() {
+        val ext = current?.file?.extension?.lowercase() ?: ""
+        val canRun = ext == "html" || ext == "htm" || ext == "css" || ext == "js" || ext == "mjs"
+        b.toolbar.menu.findItem(R.id.action_run)?.isVisible = canRun
     }
 
     private fun updateTabTitle(tab: EditorTab) {
@@ -288,7 +350,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun closeTab(tab: EditorTab) {
         if (tab === current) tab.text = b.editor.text.toString()
-        if (tab.modified) {
+        if (tab.modified && autosave) {
+            if (save(tab)) doClose(tab)
+        } else if (tab.modified) {
             MaterialAlertDialogBuilder(this)
                 .setTitle("Simpan perubahan?")
                 .setMessage(tab.file.name)
@@ -333,9 +397,24 @@ class MainActivity : AppCompatActivity() {
 
     private fun highlight() {
         val t = current ?: return
+        val gen = highlightGen.incrementAndGet()
         val e = b.editor.text
-        if (e.length > 300_000) return
-        Highlighter.apply(e, t.file.extension.lowercase())
+        if (e.length > highlightMax) {
+            Highlighter.clear(e)
+            return
+        }
+        val ext = t.file.extension.lowercase()
+        val text = e.toString()
+        highlightExecutor.execute {
+            val spans = Highlighter.compute(text, ext) { highlightGen.get() != gen }
+            if (spans != null) {
+                runOnUiThread {
+                    if (!isFinishing && gen == highlightGen.get()) {
+                        Highlighter.applySpans(b.editor.text, spans)
+                    }
+                }
+            }
+        }
     }
 
     // ---------- Run ----------
@@ -359,12 +438,7 @@ class MainActivity : AppCompatActivity() {
                 if (target != null) preview(root, target)
                 else toast("Buat index.html yang memuat file ini, lalu jalankan")
             }
-            "php", "phtml" -> MaterialAlertDialogBuilder(this)
-                .setTitle("PHP")
-                .setMessage("Menjalankan PHP butuh interpreter PHP yang dibundel di dalam aplikasi. Ini dikerjakan di Tahap 2. Sementara ini file PHP sudah bisa diedit dengan syntax highlight.")
-                .setPositiveButton("OK", null)
-                .show()
-            else -> toast("Tipe file ini belum bisa dijalankan")
+            else -> toast("Tipe file ini tidak bisa dijalankan")
         }
     }
 
@@ -456,6 +530,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (current != null) {
             b.toolbar.title = current?.file?.name
+            updateRunVisibility()
             highlight()
         }
         adapter.refresh()

@@ -4,6 +4,11 @@ import android.text.Editable
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
 
+/**
+ * Highlighter dijalankan di thread terpisah (compute) lalu hasilnya dipasang di UI thread (applySpans).
+ * Regex memakai pola "unrolled" supaya tidak StackOverflow di string panjang,
+ * dan bisa dibatalkan di tengah jalan lewat callback cancelled().
+ */
 object Highlighter {
     private val KEYWORD = 0xFFCBA6F7.toInt()
     private val STRING = 0xFFA6E3A1.toInt()
@@ -14,13 +19,28 @@ object Highlighter {
     private val FUNC = 0xFF89B4FA.toInt()
     private val VAR = 0xFFF5C2E7.toInt()
 
+    private const val MAX_SPANS = 10000
+
     private class Rule(val regex: Regex, val colors: IntArray)
 
-    // warna untuk seluruh match
+    private class CancelledException : RuntimeException()
+
+    private class Guarded(private val s: String, private val cancelled: () -> Boolean) : CharSequence {
+        private var n = 0
+        override val length: Int get() = s.length
+        override fun get(index: Int): Char {
+            n++
+            if ((n and 0x3FFF) == 0 && cancelled()) throw CancelledException()
+            return s[index]
+        }
+
+        override fun subSequence(startIndex: Int, endIndex: Int): CharSequence = s.subSequence(startIndex, endIndex)
+        override fun toString(): String = s
+    }
+
     private fun whole(p: String, c: Int, opts: Set<RegexOption> = emptySet()) =
         Rule(Regex(p, opts), intArrayOf(c))
 
-    // warna per grup (grup 1, 2, ...)
     private fun groups(p: String, vararg c: Int) =
         Rule(Regex(p), intArrayOf(0) + c)
 
@@ -33,11 +53,14 @@ object Highlighter {
     )
 
     private val CSS = listOf(
-        whole("""[.#][a-zA-Z_][\w-]*(?=[^;{}]*\{)""", TAG),
+        whole("""[.#][a-zA-Z_][\w-]*(?=[^;{}\n]*\{)""", TAG),
         groups("""([a-zA-Z-]+)\s*(?=:)""", ATTR),
         whole("""#[0-9a-fA-F]{3,8}\b|-?\b\d+(?:\.\d+)?(?:px|em|rem|%|vh|vw|vmin|vmax|s|ms|deg|fr)?""", NUMBER),
         whole("""@[a-zA-Z-]+""", KEYWORD),
-        groups("""("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|(/\*[\s\S]*?\*/)""", STRING, COMMENT)
+        groups(
+            """("[^"\\\n]*(?:\\.[^"\\\n]*)*"|'[^'\\\n]*(?:\\.[^'\\\n]*)*')|(/\*[\s\S]*?\*/)""",
+            STRING, COMMENT
+        )
     )
 
     private const val JS_KW =
@@ -47,7 +70,10 @@ object Highlighter {
         groups("""\b([a-zA-Z_$][\w$]*)(?=\()""", FUNC),
         whole("""\b\d+(?:\.\d+)?\b""", NUMBER),
         whole(JS_KW, KEYWORD),
-        groups("""("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|(//[^\n]*|/\*[\s\S]*?\*/)""", STRING, COMMENT)
+        groups(
+            """("[^"\\\n]*(?:\\.[^"\\\n]*)*"|'[^'\\\n]*(?:\\.[^'\\\n]*)*'|`[^`\\]*(?:\\[\s\S][^`\\]*)*`)|(//[^\n]*|/\*[\s\S]*?\*/)""",
+            STRING, COMMENT
+        )
     )
 
     private const val PHP_KW =
@@ -59,68 +85,94 @@ object Highlighter {
         whole(PHP_KW, KEYWORD, setOf(RegexOption.IGNORE_CASE)),
         whole("""\$[a-zA-Z_]\w*""", VAR),
         whole("""<\?php|<\?=|<\?|\?>""", TAG),
-        groups("""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(//[^\n]*|#[^\n]*|/\*[\s\S]*?\*/)""", STRING, COMMENT)
+        groups(
+            """("[^"\\]*(?:\\[\s\S][^"\\]*)*"|'[^'\\]*(?:\\[\s\S][^'\\]*)*')|(//[^\n]*|#[^\n]*|/\*[\s\S]*?\*/)""",
+            STRING, COMMENT
+        )
     )
 
     private val JSON = listOf(
         whole("""-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b""", NUMBER),
         whole("""\b(?:true|false|null)\b""", KEYWORD),
-        whole("""\x22(?:\\.|[^\x22\\\n])*\x22""", STRING),
-        groups("""\x22(?:\\.|[^\x22\\\n])*\x22\s*(:)""", TAG)
+        whole("""\x22[^\x22\\\n]*(?:\\.[^\x22\\\n]*)*\x22""", STRING),
+        groups("""\x22[^\x22\\\n]*(?:\\.[^\x22\\\n]*)*\x22\s*(:)""", TAG)
     )
 
     private val SCRIPT_BLOCK = Regex("""<script[^>]*>([\s\S]*?)</script>""", RegexOption.IGNORE_CASE)
     private val STYLE_BLOCK = Regex("""<style[^>]*>([\s\S]*?)</style>""", RegexOption.IGNORE_CASE)
     private val PHP_BLOCK = Regex("""<\?(?:php|=)?[\s\S]*?(?:\?>|\z)""")
 
-    fun apply(e: Editable, ext: String) {
-        for (s in e.getSpans(0, e.length, ForegroundColorSpan::class.java)) e.removeSpan(s)
-        val text = e.toString()
-        when (ext) {
-            "html", "htm" -> {
-                run(e, text, HTML, 0, text.length)
-                embedded(e, text)
-            }
-            "php", "phtml" -> {
-                run(e, text, HTML, 0, text.length)
-                embedded(e, text)
-                for (m in PHP_BLOCK.findAll(text)) {
-                    run(e, text, PHP, m.range.first, m.range.last + 1)
+    /** Dijalankan di background thread. Return null kalau dibatalkan. */
+    fun compute(text: String, ext: String, cancelled: () -> Boolean): List<IntArray>? {
+        val out = ArrayList<IntArray>()
+        try {
+            when (ext) {
+                "html", "htm" -> {
+                    run(out, text, HTML, 0, text.length, cancelled)
+                    embedded(out, text, cancelled)
                 }
+                "php", "phtml" -> {
+                    run(out, text, HTML, 0, text.length, cancelled)
+                    embedded(out, text, cancelled)
+                    for (m in PHP_BLOCK.findAll(Guarded(text, cancelled))) {
+                        run(out, text, PHP, m.range.first, m.range.last + 1, cancelled)
+                    }
+                }
+                "css" -> run(out, text, CSS, 0, text.length, cancelled)
+                "js", "mjs", "cjs", "ts", "jsx", "tsx" -> run(out, text, JS, 0, text.length, cancelled)
+                "json" -> run(out, text, JSON, 0, text.length, cancelled)
             }
-            "css" -> run(e, text, CSS, 0, text.length)
-            "js", "mjs", "cjs", "ts", "jsx", "tsx" -> run(e, text, JS, 0, text.length)
-            "json" -> run(e, text, JSON, 0, text.length)
+        } catch (e: CancelledException) {
+            return null
+        } catch (e: StackOverflowError) {
+            // pakai hasil sebagian
+        }
+        return out
+    }
+
+    private fun embedded(out: ArrayList<IntArray>, text: String, cancelled: () -> Boolean) {
+        for (m in SCRIPT_BLOCK.findAll(Guarded(text, cancelled))) {
+            val g = m.groups[1] ?: continue
+            if (g.value.isNotEmpty()) run(out, text, JS, g.range.first, g.range.last + 1, cancelled)
+        }
+        for (m in STYLE_BLOCK.findAll(Guarded(text, cancelled))) {
+            val g = m.groups[1] ?: continue
+            if (g.value.isNotEmpty()) run(out, text, CSS, g.range.first, g.range.last + 1, cancelled)
         }
     }
 
-    private fun embedded(e: Editable, text: String) {
-        for (m in SCRIPT_BLOCK.findAll(text)) {
-            val g = m.groups[1] ?: continue
-            if (g.value.isNotEmpty()) run(e, text, JS, g.range.first, g.range.last + 1)
-        }
-        for (m in STYLE_BLOCK.findAll(text)) {
-            val g = m.groups[1] ?: continue
-            if (g.value.isNotEmpty()) run(e, text, CSS, g.range.first, g.range.last + 1)
-        }
-    }
-
-    private fun run(e: Editable, text: String, rules: List<Rule>, start: Int, end: Int) {
-        val seg = if (start == 0 && end == text.length) text else text.substring(start, end)
+    private fun run(
+        out: ArrayList<IntArray>, text: String, rules: List<Rule>,
+        start: Int, end: Int, cancelled: () -> Boolean
+    ) {
+        val raw = if (start == 0 && end == text.length) text else text.substring(start, end)
+        val seg = Guarded(raw, cancelled)
         for (r in rules) {
+            if (cancelled()) throw CancelledException()
             for (m in r.regex.findAll(seg)) {
+                if (out.size >= MAX_SPANS) return
                 for (i in r.colors.indices) {
                     val c = r.colors[i]
                     if (c == 0) continue
                     val g = m.groups[i] ?: continue
                     if (g.value.isEmpty()) continue
-                    e.setSpan(
-                        ForegroundColorSpan(c),
-                        start + g.range.first,
-                        start + g.range.last + 1,
-                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                    )
+                    out.add(intArrayOf(start + g.range.first, start + g.range.last + 1, c))
                 }
+            }
+        }
+    }
+
+    fun clear(e: Editable) {
+        for (s in e.getSpans(0, e.length, ForegroundColorSpan::class.java)) e.removeSpan(s)
+    }
+
+    /** Dijalankan di UI thread. */
+    fun applySpans(e: Editable, spans: List<IntArray>) {
+        clear(e)
+        val len = e.length
+        for (s in spans) {
+            if (s[0] < s[1] && s[1] <= len) {
+                e.setSpan(ForegroundColorSpan(s[2]), s[0], s[1], Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
         }
     }
