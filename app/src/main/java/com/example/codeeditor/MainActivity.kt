@@ -16,10 +16,15 @@ import android.provider.DocumentsContract
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputFilter
+import android.text.Spanned
 import android.text.TextWatcher
+import android.text.style.BackgroundColorSpan
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MenuItem
 import android.view.View
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -34,6 +39,7 @@ import androidx.core.view.GravityCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.example.codeeditor.databinding.ActivityMainBinding
 import com.example.codeeditor.databinding.ItemTabBinding
+import com.example.codeeditor.databinding.ViewPreviewPanelBinding
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.tabs.TabLayout
 import java.io.File
@@ -59,17 +65,39 @@ class MainActivity : AppCompatActivity() {
     private var current: EditorTab? = null
     private var projectRoot: File? = null
     private var loading = false
+
+    // pengaturan
     private var autosave = true
+    private var highlightOn = true
+    private var autocompleteOn = true
+    private var autoEditOn = true
+
+    // penanda edit programatik
     private var applyingHistory = false
+    private var skipFilter = false
     private var pendStart = 0
     private var pendOld = ""
     private var pendNew = ""
 
+    // cari & ganti
+    private var matchStart = -1
+    private var matchEnd = -1
+    private var findCase = false
+    private val findSpan = BackgroundColorSpan(0x66F9E2AF)
+
+    // preview langsung
+    private var panel: PreviewPanel? = null
+    private var previewRoot: View? = null
+
     private val handler = Handler(Looper.getMainLooper())
     private val highlightRunnable = Runnable { highlight() }
+    private val suggestRunnable = Runnable { computeSuggestions() }
     private val autosaveRunnable = Runnable {
         val t = current
         if (t != null && t.modified) saveAsync(t, false)
+    }
+    private val reloadRunnable = Runnable {
+        if (previewRoot?.visibility == View.VISIBLE) panel?.reload()
     }
     private val highlightGen = AtomicInteger(0)
     private val highlightExecutor =
@@ -107,50 +135,7 @@ class MainActivity : AppCompatActivity() {
         b.fileList.adapter = adapter
 
         b.toolbar.setNavigationOnClickListener { b.drawer.openDrawer(GravityCompat.START) }
-        b.toolbar.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
-                R.id.action_save -> {
-                    current?.let { saveAsync(it, true) }
-                    true
-                }
-                R.id.action_run -> {
-                    runCurrent()
-                    true
-                }
-                R.id.action_undo -> {
-                    doUndo()
-                    true
-                }
-                R.id.action_redo -> {
-                    doRedo()
-                    true
-                }
-                R.id.action_save_all -> {
-                    saveAll()
-                    true
-                }
-                R.id.action_autosave -> {
-                    autosave = !autosave
-                    item.isChecked = autosave
-                    prefs.edit().putBoolean("autosave", autosave).apply()
-                    if (autosave) current?.let { if (it.modified) saveAsync(it, false) }
-                    true
-                }
-                R.id.action_new_file -> {
-                    val r = projectRoot
-                    if (r == null) toast("Pilih folder project dulu")
-                    else askName("File baru") { n -> createIn(r, n, false) }
-                    true
-                }
-                R.id.action_new_folder -> {
-                    val r = projectRoot
-                    if (r == null) toast("Pilih folder project dulu")
-                    else askName("Folder baru") { n -> createIn(r, n, true) }
-                    true
-                }
-                else -> false
-            }
-        }
+        b.toolbar.setOnMenuItemClickListener { item -> onMenu(item) }
 
         b.tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
             override fun onTabSelected(tab: TabLayout.Tab?) {
@@ -161,9 +146,23 @@ class MainActivity : AppCompatActivity() {
             override fun onTabReselected(tab: TabLayout.Tab?) {}
         })
 
-        // Mode baca-saja: tolak semua perubahan teks
-        b.editor.filters = arrayOf(InputFilter { _, _, _, dest, dstart, dend ->
-            if (!loading && current?.readOnly == true) dest.subSequence(dstart, dend) else null
+        // Filter: mode baca-saja, auto-indent, auto-close
+        b.editor.filters = arrayOf(InputFilter { source, _, _, dest, dstart, dend ->
+            val t = current
+            if (!loading && t != null && t.readOnly) {
+                dest.subSequence(dstart, dend)
+            } else if (loading || applyingHistory || skipFilter || t == null || !autoEditOn) {
+                null
+            } else {
+                val r = AutoEdit.handle(source, dest, dstart, dend, t.file.extension.lowercase())
+                if (r == null) {
+                    null
+                } else {
+                    val pos = r.cursor
+                    b.editor.post { b.editor.setSelection(minOf(pos, b.editor.length())) }
+                    r.text
+                }
+            }
         })
 
         b.editor.addTextChangedListener(object : TextWatcher {
@@ -183,15 +182,24 @@ class MainActivity : AppCompatActivity() {
                 if (loading) return
                 val t = current ?: return
                 if (t.readOnly) return
-                if (!applyingHistory) t.history.record(pendStart, pendOld, pendNew)
+                if (!applyingHistory) {
+                    if (pendOld == pendNew) return
+                    t.history.record(pendStart, pendOld, pendNew)
+                }
                 t.version++
                 highlightGen.incrementAndGet()
                 if (!t.modified) {
                     t.modified = true
                     updateTabTitle(t)
                 }
+                if (matchStart >= 0 && !skipFilter) {
+                    matchStart = -1
+                    matchEnd = -1
+                }
+                b.editor.refreshGutter()
                 updateUndoRedoState()
                 scheduleHighlight(200)
+                if (!applyingHistory) scheduleSuggest()
                 if (autosave) {
                     handler.removeCallbacks(autosaveRunnable)
                     handler.postDelayed(autosaveRunnable, 2000)
@@ -199,15 +207,15 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        // Highlight hanya untuk bagian yang terlihat di layar
+        // Highlight hanya area terlihat, khusus file besar
         b.editor.setOnScrollChangeListener { _, _, _, _, _ ->
             if (!loading && b.editor.length() > FULL_DOC_MAX) scheduleHighlight(100)
         }
 
         b.btnOpenFolder.setOnClickListener { requestStorageThenPick() }
         buildSymbolBar()
-        autosave = prefs.getBoolean("autosave", true)
-        b.toolbar.menu.findItem(R.id.action_autosave)?.isChecked = autosave
+        setupFindBar()
+        loadSettings()
         updateRunVisibility()
         updateUndoRedoState()
 
@@ -215,6 +223,8 @@ class MainActivity : AppCompatActivity() {
             override fun handleOnBackPressed() {
                 if (b.drawer.isDrawerOpen(GravityCompat.START)) {
                     b.drawer.closeDrawer(GravityCompat.START)
+                } else if (b.findBar.visibility == View.VISIBLE) {
+                    closeFind()
                 } else {
                     finish()
                 }
@@ -231,6 +241,73 @@ class MainActivity : AppCompatActivity() {
         showCrashReportIfAny()
     }
 
+    private fun loadSettings() {
+        autosave = prefs.getBoolean("autosave", true)
+        highlightOn = prefs.getBoolean("highlight", true)
+        autocompleteOn = prefs.getBoolean("autocomplete", true)
+        autoEditOn = prefs.getBoolean("autoedit", true)
+        val menu = b.toolbar.menu
+        menu.findItem(R.id.action_autosave)?.isChecked = autosave
+        menu.findItem(R.id.action_highlight)?.isChecked = highlightOn
+        menu.findItem(R.id.action_autocomplete)?.isChecked = autocompleteOn
+        menu.findItem(R.id.action_autoedit)?.isChecked = autoEditOn
+
+        val lineNo = prefs.getBoolean("lineNumbers", true)
+        menu.findItem(R.id.action_linenumbers)?.isChecked = lineNo
+        val px = prefs.getFloat("fontPx", 0f)
+        if (px > 0f) b.editor.setTextSizePx(px)
+        b.editor.onZoomFinished = { v -> prefs.edit().putFloat("fontPx", v).apply() }
+        b.editor.showLineNumbers = lineNo
+        b.editor.refreshGutter(true)
+    }
+
+    private fun toggleItem(item: MenuItem, key: String, currentValue: Boolean): Boolean {
+        val v = !currentValue
+        item.isChecked = v
+        prefs.edit().putBoolean(key, v).apply()
+        return v
+    }
+
+    private fun onMenu(item: MenuItem): Boolean {
+        when (item.itemId) {
+            R.id.action_undo -> doUndo()
+            R.id.action_redo -> doRedo()
+            R.id.action_save -> current?.let { saveAsync(it, true) }
+            R.id.action_run -> runCurrent()
+            R.id.action_find -> toggleFind()
+            R.id.action_save_all -> saveAll()
+            R.id.action_autosave -> {
+                autosave = toggleItem(item, "autosave", autosave)
+                if (autosave) current?.let { if (it.modified) saveAsync(it, false) }
+            }
+            R.id.action_highlight -> {
+                highlightOn = toggleItem(item, "highlight", highlightOn)
+                if (highlightOn) scheduleHighlight(10) else Highlighter.clear(b.editor.text)
+            }
+            R.id.action_autocomplete -> {
+                autocompleteOn = toggleItem(item, "autocomplete", autocompleteOn)
+                if (!autocompleteOn) hideSuggestions()
+            }
+            R.id.action_autoedit -> autoEditOn = toggleItem(item, "autoedit", autoEditOn)
+            R.id.action_linenumbers -> {
+                val v = toggleItem(item, "lineNumbers", b.editor.showLineNumbers)
+                b.editor.showLineNumbers = v
+            }
+            R.id.action_new_file -> {
+                val r = projectRoot
+                if (r == null) toast("Pilih folder project dulu")
+                else askName("File baru") { n -> createIn(r, n, false) }
+            }
+            R.id.action_new_folder -> {
+                val r = projectRoot
+                if (r == null) toast("Pilih folder project dulu")
+                else askName("Folder baru") { n -> createIn(r, n, true) }
+            }
+            else -> return false
+        }
+        return true
+    }
+
     override fun onStop() {
         saveAll()
         super.onStop()
@@ -241,6 +318,7 @@ class MainActivity : AppCompatActivity() {
         highlightGen.incrementAndGet()
         highlightExecutor.shutdownNow()
         ioExecutor.shutdown()
+        panel?.destroy()
         super.onDestroy()
     }
 
@@ -335,6 +413,7 @@ class MainActivity : AppCompatActivity() {
     private fun openProject(dir: File) {
         saveAll()
         for (t in tabs.toList()) doClose(t)
+        closeLivePreview()
         projectRoot = dir
         prefs.edit().putString("root", dir.absolutePath).apply()
         b.projectName.text = dir.name
@@ -353,7 +432,6 @@ class MainActivity : AppCompatActivity() {
             toast("File terlalu besar (maks 5 MB)")
             return
         }
-        // Semua pekerjaan berat (baca, lipat base64, cek baris panjang) di thread terpisah
         ioExecutor.execute {
             var raw: String? = null
             try {
@@ -421,26 +499,31 @@ class MainActivity : AppCompatActivity() {
         handler.removeCallbacks(autosaveRunnable)
         handler.removeCallbacks(highlightRunnable)
         highlightGen.incrementAndGet()
+        hideSuggestions()
+        matchStart = -1
+        matchEnd = -1
         b.toolbar.title = tab?.file?.name ?: "Code Editor"
         b.toolbar.subtitle = if (tab != null && tab.readOnly) "Mode baca-saja" else null
         updateRunVisibility()
         updateUndoRedoState()
         if (tab == null) {
             b.editor.visibility = View.GONE
-            b.symbolScroll.visibility = View.GONE
+            b.bottomBar.visibility = View.GONE
             b.emptyView.visibility = View.VISIBLE
             return
         }
         b.emptyView.visibility = View.GONE
         b.editor.visibility = View.VISIBLE
-        b.symbolScroll.visibility = if (tab.readOnly) View.GONE else View.VISIBLE
+        b.bottomBar.visibility = if (tab.readOnly) View.GONE else View.VISIBLE
         b.editor.setShowSoftInputOnFocus(!tab.readOnly)
         loading = true
         b.editor.setText(tab.text)
         b.editor.scrollTo(0, 0)
         loading = false
+        b.editor.refreshGutter()
         Highlighter.clear(b.editor.text)
         scheduleHighlight(60)
+        followLivePreview(tab)
     }
 
     private fun updateRunVisibility() {
@@ -481,7 +564,13 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- Simpan ----------
 
-    /** Simpan di background; urutan tulis dijaga oleh satu thread. */
+    private fun onSaved() {
+        if (previewRoot?.visibility == View.VISIBLE && panel?.currentPath != null) {
+            handler.removeCallbacks(reloadRunnable)
+            handler.postDelayed(reloadRunnable, 300)
+        }
+    }
+
     private fun saveAsync(tab: EditorTab, announce: Boolean) {
         if (tab.readOnly) return
         if (tab === current) tab.text = b.editor.text.toString()
@@ -502,6 +591,7 @@ class MainActivity : AppCompatActivity() {
                         updateTabTitle(tab)
                     }
                     if (announce) toast("Tersimpan")
+                    onSaved()
                 } else {
                     toast("Gagal menyimpan ${file.name}")
                 }
@@ -509,7 +599,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Simpan langsung (untuk tutup tab / keluar app). Menunggu antrean tulis sebelumnya selesai dulu. */
     private fun saveSync(tab: EditorTab): Boolean {
         if (tab.readOnly) return true
         if (tab === current) tab.text = b.editor.text.toString()
@@ -522,6 +611,7 @@ class MainActivity : AppCompatActivity() {
             tab.file.writeText(TextFolder.unfold(tab.text, tab.blobs))
             tab.modified = false
             updateTabTitle(tab)
+            onSaved()
             true
         } catch (e: Throwable) {
             toast("Gagal menyimpan: ${e.message}")
@@ -535,7 +625,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ---------- Syntax highlight (hanya area yang terlihat) ----------
+    // ---------- Syntax highlight ----------
 
     private fun scheduleHighlight(delayMs: Long) {
         handler.removeCallbacks(highlightRunnable)
@@ -545,7 +635,7 @@ class MainActivity : AppCompatActivity() {
     private fun highlight() {
         val t = current ?: return
         val ed = b.editor
-        if (t.readOnly) {
+        if (t.readOnly || !highlightOn) {
             Highlighter.clear(ed.text)
             return
         }
@@ -610,7 +700,7 @@ class MainActivity : AppCompatActivity() {
         val e = b.editor.text
         val s = start.coerceIn(0, e.length)
         val end = (start + removeLen).coerceIn(s, e.length)
-        android.view.inputmethod.BaseInputConnection.removeComposingSpans(e)
+        BaseInputConnection.removeComposingSpans(e)
         applyingHistory = true
         try {
             e.replace(s, end, insert)
@@ -623,9 +713,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateUndoRedoState() {
         val t = current
-        val ro = t == null || t.readOnly
-        setMenuEnabled(R.id.action_undo, !ro && t != null && t.history.canUndo)
-        setMenuEnabled(R.id.action_redo, !ro && t != null && t.history.canRedo)
+        val ok = t != null && !t.readOnly
+        setMenuEnabled(R.id.action_undo, ok && t != null && t.history.canUndo)
+        setMenuEnabled(R.id.action_redo, ok && t != null && t.history.canRedo)
     }
 
     private fun setMenuEnabled(id: Int, on: Boolean) {
@@ -634,7 +724,356 @@ class MainActivity : AppCompatActivity() {
         item.icon?.mutate()?.alpha = if (on) 255 else 70
     }
 
-    // ---------- Run ----------
+    // ---------- Cari & ganti ----------
+
+    private fun setupFindBar() {
+        b.btnFindClose.setOnClickListener { closeFind() }
+        b.btnFindNext.setOnClickListener { doFind(true) }
+        b.btnFindPrev.setOnClickListener { doFind(false) }
+        b.btnFindCase.setOnClickListener {
+            findCase = !findCase
+            b.btnFindCase.setTextColor(if (findCase) 0xFFA6E3A1.toInt() else 0xFF89B4FA.toInt())
+            doFind(true, true)
+        }
+        b.btnReplace.setOnClickListener { replaceCurrent() }
+        b.btnReplaceAll.setOnClickListener { replaceAll() }
+        b.findInput.setOnEditorActionListener { _, _, _ ->
+            doFind(true)
+            true
+        }
+        b.findInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                doFind(true, true)
+            }
+        })
+    }
+
+    private fun toggleFind() {
+        if (current == null) {
+            toast("Buka file dulu")
+            return
+        }
+        if (b.findBar.visibility == View.VISIBLE) {
+            closeFind()
+            return
+        }
+        b.findBar.visibility = View.VISIBLE
+        val ed = b.editor
+        val a = ed.selectionStart
+        val z = ed.selectionEnd
+        if (a >= 0 && z > a && z - a < 100) {
+            val sel = ed.text.subSequence(a, z).toString()
+            if (!sel.contains('\n')) b.findInput.setText(sel)
+        }
+        b.findInput.requestFocus()
+        b.findInput.setSelection(b.findInput.text.length)
+        getSystemService(InputMethodManager::class.java)?.showSoftInput(b.findInput, 0)
+    }
+
+    private fun closeFind() {
+        b.findBar.visibility = View.GONE
+        clearMatch()
+        getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(b.findInput.windowToken, 0)
+        b.editor.requestFocus()
+    }
+
+    private fun clearMatch() {
+        matchStart = -1
+        matchEnd = -1
+        b.editor.text.removeSpan(findSpan)
+    }
+
+    private fun doFind(forward: Boolean, keepPos: Boolean = false) {
+        val q = b.findInput.text.toString()
+        if (q.isEmpty() || current == null) {
+            clearMatch()
+            b.findCount.text = "0"
+            return
+        }
+        val text = b.editor.text.toString()
+        val ic = !findCase
+        var idx: Int
+        if (forward) {
+            val from = if (keepPos && matchStart >= 0) matchStart
+            else if (matchEnd >= 0) matchEnd
+            else maxOf(b.editor.selectionEnd, 0)
+            idx = text.indexOf(q, from, ic)
+            if (idx < 0) idx = text.indexOf(q, 0, ic)
+        } else {
+            val from = if (matchStart > 0) matchStart - 1 else text.length
+            idx = text.lastIndexOf(q, from, ic)
+            if (idx < 0) idx = text.lastIndexOf(q, text.length, ic)
+        }
+        if (idx < 0) {
+            clearMatch()
+            b.findCount.text = "0"
+            return
+        }
+        matchStart = idx
+        matchEnd = idx + q.length
+        b.editor.text.setSpan(findSpan, matchStart, matchEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        scrollToOffset(matchStart)
+        updateFindCount(text, q, idx)
+    }
+
+    private fun scrollToOffset(offset: Int) {
+        val l = b.editor.layout ?: return
+        val y = l.getLineTop(l.getLineForOffset(offset))
+        val visible = b.editor.height - b.editor.extendedPaddingTop - b.editor.extendedPaddingBottom
+        val maxY = maxOf(0, l.height - visible)
+        b.editor.scrollTo(0, (y - visible / 3).coerceIn(0, maxY))
+    }
+
+    private fun updateFindCount(text: String, q: String, idx: Int) {
+        if (text.length > 500_000) {
+            b.findCount.text = "•"
+            return
+        }
+        var count = 0
+        var cur = 0
+        var pos = 0
+        while (true) {
+            val i = text.indexOf(q, pos, !findCase)
+            if (i < 0) break
+            count++
+            if (i == idx) cur = count
+            pos = i + maxOf(1, q.length)
+            if (count >= 9999) break
+        }
+        b.findCount.text = "$cur/$count"
+    }
+
+    private fun replaceCurrent() {
+        val t = current ?: return
+        if (t.readOnly) {
+            toast("File ini baca-saja")
+            return
+        }
+        val q = b.findInput.text.toString()
+        if (q.isEmpty()) return
+        val e = b.editor.text
+        if (matchStart < 0 || matchEnd > e.length) {
+            doFind(true)
+            return
+        }
+        val seg = e.subSequence(matchStart, matchEnd).toString()
+        if (!seg.equals(q, ignoreCase = !findCase)) {
+            doFind(true)
+            return
+        }
+        val repl = b.replaceInput.text.toString()
+        val s = matchStart
+        e.removeSpan(findSpan)
+        skipFilter = true
+        try {
+            e.replace(s, matchEnd, repl)
+        } finally {
+            skipFilter = false
+        }
+        matchStart = -1
+        matchEnd = s + repl.length
+        doFind(true)
+    }
+
+    private fun replaceAll() {
+        val t = current ?: return
+        if (t.readOnly) {
+            toast("File ini baca-saja")
+            return
+        }
+        val q = b.findInput.text.toString()
+        if (q.isEmpty()) return
+        val e = b.editor.text
+        val s = e.toString()
+        val out = s.replace(q, b.replaceInput.text.toString(), ignoreCase = !findCase)
+        if (out == s) {
+            toast("Tidak ada yang diganti")
+            return
+        }
+        var count = 0
+        var pos = 0
+        while (true) {
+            val i = s.indexOf(q, pos, !findCase)
+            if (i < 0) break
+            count++
+            pos = i + maxOf(1, q.length)
+        }
+        e.removeSpan(findSpan)
+        skipFilter = true
+        try {
+            e.replace(0, e.length, out)
+        } finally {
+            skipFilter = false
+        }
+        matchStart = -1
+        matchEnd = -1
+        b.findCount.text = "0"
+        toast("$count diganti")
+    }
+
+    // ---------- Autocomplete & Emmet ----------
+
+    private fun scheduleSuggest() {
+        if (!autocompleteOn) return
+        handler.removeCallbacks(suggestRunnable)
+        handler.postDelayed(suggestRunnable, 150)
+    }
+
+    private fun hideSuggestions() {
+        handler.removeCallbacks(suggestRunnable)
+        b.suggestScroll.visibility = View.GONE
+    }
+
+    private fun computeSuggestions() {
+        val t = current
+        if (t == null || t.readOnly || !autocompleteOn) {
+            hideSuggestions()
+            return
+        }
+        val ed = b.editor
+        val cur = ed.selectionStart
+        if (cur < 0 || cur != ed.selectionEnd) {
+            hideSuggestions()
+            return
+        }
+        val ext = t.file.extension.lowercase()
+        val text = ed.text
+        val emmet = Emmet.find(text, cur, ext)
+        val sug = Completion.suggest(text, cur, ext)
+        if (emmet == null && sug == null) {
+            hideSuggestions()
+            return
+        }
+        b.suggestBar.removeAllViews()
+        addChip("✕") { hideSuggestions() }
+        if (emmet != null) {
+            val preview = emmet.result.text.replace("\n", " ").take(28)
+            addChip("⇥ $preview") { applyEmmet(emmet) }
+        }
+        if (sug != null) {
+            for (item in sug.items) {
+                addChip(item.label) { applySuggestion(sug, item) }
+            }
+        }
+        b.suggestScroll.scrollTo(0, 0)
+        b.suggestScroll.visibility = View.VISIBLE
+    }
+
+    private fun addChip(label: String, onClick: () -> Unit) {
+        val tv = TextView(this)
+        tv.text = label
+        tv.setTextColor(0xFFCDD6F4.toInt())
+        tv.textSize = 14f
+        tv.gravity = Gravity.CENTER
+        tv.setPadding(dp(12), 0, dp(12), 0)
+        tv.setBackgroundResource(R.drawable.bg_chip)
+        tv.setOnClickListener { onClick() }
+        val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32))
+        lp.setMargins(dp(4), 0, dp(4), 0)
+        b.suggestBar.addView(tv, lp)
+    }
+
+    private fun replaceProgrammatic(start: Int, end: Int, text: String) {
+        val e = b.editor.text
+        BaseInputConnection.removeComposingSpans(e)
+        skipFilter = true
+        try {
+            e.replace(start, end, text)
+        } finally {
+            skipFilter = false
+        }
+    }
+
+    private fun applySuggestion(sug: Completion.Suggestion, item: Completion.Item) {
+        val ed = b.editor
+        if (ed.selectionStart != sug.end || sug.end > ed.length()) {
+            hideSuggestions()
+            return
+        }
+        replaceProgrammatic(sug.start, sug.end, item.insert)
+        ed.setSelection(sug.start + item.insert.length - item.back)
+        hideSuggestions()
+    }
+
+    private fun applyEmmet(f: Emmet.Found) {
+        val ed = b.editor
+        if (f.end > ed.length()) {
+            hideSuggestions()
+            return
+        }
+        replaceProgrammatic(f.start, f.end, f.result.text)
+        ed.setSelection(f.start + f.result.cursor)
+        hideSuggestions()
+    }
+
+    /** Tombol TAB: kembangkan Emmet kalau ada, kalau tidak sisipkan 2 spasi. */
+    private fun onTabKey() {
+        val t = current ?: return
+        if (t.readOnly) return
+        val ed = b.editor
+        val cur = ed.selectionStart
+        if (cur >= 0 && cur == ed.selectionEnd) {
+            val f = Emmet.find(ed.text, cur, t.file.extension.lowercase())
+            if (f != null) {
+                applyEmmet(f)
+                return
+            }
+        }
+        insertText("  ")
+    }
+
+    // ---------- Preview langsung ----------
+
+    private fun relPath(root: File, file: File): String? = try {
+        file.relativeTo(root).path.replace(File.separatorChar, '/')
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun openLivePreview(root: File, rel: String) {
+        if (panel == null) {
+            val view = b.previewStub.inflate()
+            previewRoot = view
+            val p = PreviewPanel(this, ViewPreviewPanelBinding.bind(view))
+            p.showClose(true)
+            p.showFullscreen(true)
+            p.onClose = { closeLivePreview() }
+            p.onFullscreen = { launchFullscreen() }
+            panel = p
+        }
+        previewRoot?.visibility = View.VISIBLE
+        panel?.load(root, rel)
+    }
+
+    private fun closeLivePreview() {
+        handler.removeCallbacks(reloadRunnable)
+        previewRoot?.visibility = View.GONE
+        panel?.stop()
+    }
+
+    private fun launchFullscreen() {
+        val r = projectRoot
+        val p = panel?.currentPath
+        if (r == null || p == null) return
+        startActivity(
+            Intent(this, PreviewActivity::class.java)
+                .putExtra(PreviewActivity.EXTRA_ROOT, r.absolutePath)
+                .putExtra(PreviewActivity.EXTRA_PATH, p)
+        )
+        closeLivePreview()
+    }
+
+    private fun followLivePreview(tab: EditorTab) {
+        val root = projectRoot ?: return
+        if (previewRoot?.visibility != View.VISIBLE) return
+        val ext = tab.file.extension.lowercase()
+        if (ext == "html" || ext == "htm") {
+            val rel = relPath(root, tab.file) ?: return
+            if (panel?.currentPath != rel) openLivePreview(root, rel)
+        }
+    }
 
     private fun runCurrent() {
         val tab = current
@@ -645,31 +1084,27 @@ class MainActivity : AppCompatActivity() {
         }
         saveAll()
         val file = tab.file
-        when (file.extension.lowercase()) {
-            "html", "htm" -> preview(root, file)
-            "css", "js", "mjs" -> {
-                val target = listOfNotNull(
-                    file.parentFile?.let { File(it, "index.html") },
-                    File(root, "index.html")
-                ).firstOrNull { it.isFile }
-                if (target != null) preview(root, target)
-                else toast("Buat index.html yang memuat file ini, lalu jalankan")
+        val target: File? = when (file.extension.lowercase()) {
+            "html", "htm" -> file
+            "css", "js", "mjs" -> listOfNotNull(
+                file.parentFile?.let { File(it, "index.html") },
+                File(root, "index.html")
+            ).firstOrNull { it.isFile }
+            else -> {
+                toast("Tipe file ini tidak bisa dijalankan")
+                return
             }
-            else -> toast("Tipe file ini tidak bisa dijalankan")
         }
-    }
-
-    private fun preview(root: File, file: File) {
-        val rel = try {
-            file.relativeTo(root).path.replace(File.separatorChar, '/')
-        } catch (e: Exception) {
+        if (target == null) {
+            toast("Buat index.html yang memuat file ini, lalu jalankan")
+            return
+        }
+        val rel = relPath(root, target)
+        if (rel == null) {
             toast("File di luar folder project")
             return
         }
-        val i = Intent(this, PreviewActivity::class.java)
-            .putExtra(PreviewActivity.EXTRA_ROOT, root.absolutePath)
-            .putExtra(PreviewActivity.EXTRA_PATH, rel)
-        startActivity(i)
+        openLivePreview(root, rel)
     }
 
     // ---------- Operasi file (tekan lama di tree) ----------
@@ -788,7 +1223,7 @@ class MainActivity : AppCompatActivity() {
             v.minWidth = dp(40)
             v.minHeight = dp(40)
             v.setBackgroundResource(tv.resourceId)
-            v.setOnClickListener { insertText(if (s == "TAB") "  " else s) }
+            v.setOnClickListener { if (s == "TAB") onTabKey() else insertText(s) }
             b.symbolBar.addView(
                 v,
                 LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40))
@@ -804,7 +1239,10 @@ class MainActivity : AppCompatActivity() {
         val z = maxOf(b.editor.selectionEnd, 0)
         val start = minOf(a, z)
         e.replace(start, maxOf(a, z), text)
-        b.editor.setSelection(start + text.length)
+        // posisi kursor sudah diatur oleh filter bila ada auto-close; selain itu taruh di akhir sisipan
+        if (!autoEditOn || text.length != 1 || b.editor.selectionStart != start) {
+            b.editor.setSelection(minOf(start + text.length, b.editor.length()))
+        }
     }
 
     private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_SHORT).show()

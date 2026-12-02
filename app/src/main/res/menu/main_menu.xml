@@ -22,6 +22,11 @@
         android:title="Jalankan"
         app:showAsAction="always" />
     <item
+        android:id="@+id/action_find"
+        android:icon="@drawable/ic_search"
+        android:title="Cari dan ganti"
+        app:showAsAction="ifRoom" />
+    <item
         android:id="@+id/action_save_all"
         android:title="Simpan semua"
         app:showAsAction="never" />
@@ -30,6 +35,30 @@
         android:checkable="true"
         android:checked="true"
         android:title="Simpan otomatis"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_highlight"
+        android:checkable="true"
+        android:checked="true"
+        android:title="Syntax highlight"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_autocomplete"
+        android:checkable="true"
+        android:checked="true"
+        android:title="Autocomplete dan Emmet"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_autoedit"
+        android:checkable="true"
+        android:checked="true"
+        android:title="Auto-indent dan auto-close"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_linenumbers"
+        android:checkable="true"
+        android:checked="true"
+        android:title="Nomor baris"
         app:showAsAction="never" />
     <item
         android:id="@+id/action_new_file"
