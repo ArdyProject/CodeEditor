@@ -18,6 +18,9 @@ class FileNode(val file: File, val depth: Int) {
 class EditorTab(var file: File) {
     var text: String = ""
     var modified: Boolean = false
+    var version: Int = 0
+    var readOnly: Boolean = false
+    var blobs: List<String> = emptyList()
     var view: com.example.codeeditor.databinding.ItemTabBinding? = null
     var tabRef: com.google.android.material.tabs.TabLayout.Tab? = null
 }

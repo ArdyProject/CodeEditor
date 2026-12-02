@@ -1,8 +1,11 @@
 package com.example.codeeditor
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -12,6 +15,7 @@ import android.os.Looper
 import android.provider.DocumentsContract
 import android.provider.Settings
 import android.text.Editable
+import android.text.InputFilter
 import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
@@ -19,6 +23,7 @@ import android.view.View
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -38,6 +43,14 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        private const val MAX_FILE_BYTES = 5_000_000L
+        private const val MAX_EDIT_CHARS = 1_000_000
+        private const val MAX_LINE = 10_000
+        private const val CONTEXT_LINES = 40
+        private const val MAX_WINDOW_CHARS = 80_000
+    }
+
     private lateinit var b: ActivityMainBinding
     private lateinit var adapter: FileTreeAdapter
 
@@ -45,18 +58,18 @@ class MainActivity : AppCompatActivity() {
     private var current: EditorTab? = null
     private var projectRoot: File? = null
     private var loading = false
+    private var autosave = true
 
     private val handler = Handler(Looper.getMainLooper())
     private val highlightRunnable = Runnable { highlight() }
     private val autosaveRunnable = Runnable {
         val t = current
-        if (t != null && t.modified) save(t)
+        if (t != null && t.modified) saveAsync(t, false)
     }
-    private var autosave = true
     private val highlightGen = AtomicInteger(0)
-    private val highlightExecutor = Executors.newSingleThreadExecutor { r -> Thread(null, r, "highlight", 8L * 1024 * 1024) }
+    private val highlightExecutor =
+        Executors.newSingleThreadExecutor { r -> Thread(null, r, "highlight", 8L * 1024 * 1024) }
     private val ioExecutor = Executors.newSingleThreadExecutor()
-    private val highlightMax = 150_000
     private val prefs by lazy { getSharedPreferences("prefs", MODE_PRIVATE) }
 
     private val pickFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -92,7 +105,7 @@ class MainActivity : AppCompatActivity() {
         b.toolbar.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 R.id.action_save -> {
-                    current?.let { save(it) }
+                    current?.let { saveAsync(it, true) }
                     true
                 }
                 R.id.action_run -> {
@@ -107,7 +120,7 @@ class MainActivity : AppCompatActivity() {
                     autosave = !autosave
                     item.isChecked = autosave
                     prefs.edit().putBoolean("autosave", autosave).apply()
-                    if (autosave) current?.let { if (it.modified) save(it) }
+                    if (autosave) current?.let { if (it.modified) saveAsync(it, false) }
                     true
                 }
                 R.id.action_new_file -> {
@@ -135,25 +148,36 @@ class MainActivity : AppCompatActivity() {
             override fun onTabReselected(tab: TabLayout.Tab?) {}
         })
 
+        // Mode baca-saja: tolak semua perubahan teks
+        b.editor.filters = arrayOf(InputFilter { _, _, _, dest, dstart, dend ->
+            if (!loading && current?.readOnly == true) dest.subSequence(dstart, dend) else null
+        })
+
         b.editor.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 if (loading) return
                 val t = current ?: return
+                if (t.readOnly) return
+                t.version++
+                highlightGen.incrementAndGet()
                 if (!t.modified) {
                     t.modified = true
                     updateTabTitle(t)
                 }
-                highlightGen.incrementAndGet()
-                handler.removeCallbacks(highlightRunnable)
-                handler.postDelayed(highlightRunnable, 250)
+                scheduleHighlight(200)
                 if (autosave) {
                     handler.removeCallbacks(autosaveRunnable)
-                    handler.postDelayed(autosaveRunnable, 1500)
+                    handler.postDelayed(autosaveRunnable, 2000)
                 }
             }
         })
+
+        // Highlight hanya untuk bagian yang terlihat di layar
+        b.editor.setOnScrollChangeListener { _, _, _, _, _ ->
+            if (!loading) scheduleHighlight(100)
+        }
 
         b.btnOpenFolder.setOnClickListener { requestStorageThenPick() }
         buildSymbolBar()
@@ -177,6 +201,8 @@ class MainActivity : AppCompatActivity() {
         } else {
             b.drawer.post { b.drawer.openDrawer(GravityCompat.START) }
         }
+
+        showCrashReportIfAny()
     }
 
     override fun onStop() {
@@ -188,8 +214,40 @@ class MainActivity : AppCompatActivity() {
         handler.removeCallbacksAndMessages(null)
         highlightGen.incrementAndGet()
         highlightExecutor.shutdownNow()
-        ioExecutor.shutdownNow()
+        ioExecutor.shutdown()
         super.onDestroy()
+    }
+
+    // ---------- Laporan crash ----------
+
+    private fun showCrashReportIfAny() {
+        val f = File(filesDir, "crash.txt")
+        if (!f.exists()) return
+        val txt = try {
+            f.readText().take(5000)
+        } catch (e: Exception) {
+            ""
+        }
+        f.delete()
+        if (txt.isBlank()) return
+        val tv = TextView(this)
+        tv.text = txt
+        tv.setTextIsSelectable(true)
+        tv.textSize = 11f
+        tv.typeface = Typeface.MONOSPACE
+        tv.setPadding(dp(16), dp(8), dp(16), dp(8))
+        val sv = ScrollView(this)
+        sv.addView(tv)
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Aplikasi sempat crash")
+            .setView(sv)
+            .setPositiveButton("Salin") { _, _ ->
+                val cm = getSystemService(ClipboardManager::class.java)
+                cm.setPrimaryClip(ClipData.newPlainText("crash", txt))
+                toast("Disalin, kirim ke Claude")
+            }
+            .setNegativeButton("Tutup", null)
+            .show()
     }
 
     // ---------- Izin & pemilihan folder ----------
@@ -265,32 +323,42 @@ class MainActivity : AppCompatActivity() {
             existing.tabRef?.select()
             return
         }
-        if (file.length() > 2_000_000) {
-            toast("File terlalu besar (maks 2 MB)")
+        if (file.length() > MAX_FILE_BYTES) {
+            toast("File terlalu besar (maks 5 MB)")
             return
         }
-        // baca file di thread terpisah supaya UI tidak hang
+        // Semua pekerjaan berat (baca, lipat base64, cek baris panjang) di thread terpisah
         ioExecutor.execute {
-            val content = try {
-                file.readText()
-            } catch (e: Exception) {
-                null
+            var raw: String? = null
+            try {
+                raw = file.readText()
+            } catch (e: Throwable) {
+                // raw tetap null
             }
-            runOnUiThread {
-                if (!isFinishing) {
-                    if (content == null) {
-                        toast("Gagal membuka file")
-                    } else if (content.indexOf('\u0000') >= 0) {
-                        toast("Ini bukan file teks")
-                    } else {
-                        addTab(file, content)
-                    }
+            val content = raw
+            if (content == null) {
+                runOnUiThread { toast("Gagal membuka file") }
+            } else if (content.indexOf('\u0000') >= 0) {
+                runOnUiThread { toast("Ini bukan file teks") }
+            } else {
+                val folded = TextFolder.fold(content)
+                var text = folded.text
+                var readOnly = false
+                if (text.length > MAX_EDIT_CHARS || TextFolder.maxLineLength(text) > MAX_LINE) {
+                    readOnly = true
+                    text = TextFolder.makeReadable(text)
+                }
+                val finalText = text
+                val ro = readOnly
+                val blobs = if (ro) emptyList() else folded.blobs
+                runOnUiThread {
+                    if (!isFinishing) addTab(file, finalText, blobs, ro)
                 }
             }
         }
     }
 
-    private fun addTab(file: File, content: String) {
+    private fun addTab(file: File, content: String, blobs: List<String>, readOnly: Boolean) {
         val existing = tabs.firstOrNull { it.file.path == file.path }
         if (existing != null) {
             existing.tabRef?.select()
@@ -298,29 +366,37 @@ class MainActivity : AppCompatActivity() {
         }
         val tab = EditorTab(file)
         tab.text = content
+        tab.blobs = blobs
+        tab.readOnly = readOnly
         val tb = ItemTabBinding.inflate(layoutInflater)
-        tb.tabTitle.text = file.name
+        tab.view = tb
+        updateTabTitle(tab)
         tb.tabClose.setOnClickListener { closeTab(tab) }
         val t = b.tabs.newTab()
         t.customView = tb.root
         t.tag = tab
-        tab.view = tb
         tab.tabRef = t
         tabs.add(tab)
+        if (readOnly) {
+            toast("File besar / baris sangat panjang: dibuka mode baca-saja agar ringan")
+        } else if (blobs.isNotEmpty()) {
+            toast("Data base64 panjang dilipat agar ringan (tetap utuh saat disimpan)")
+        }
         b.tabs.addTab(t, true)
     }
 
     private fun showTab(tab: EditorTab?) {
         val old = current
-        if (old != null && old !== tab && tabs.contains(old)) {
+        if (old != null && old !== tab && tabs.contains(old) && !old.readOnly) {
             old.text = b.editor.text.toString()
-            if (autosave && old.modified) save(old)
+            if (autosave && old.modified) saveAsync(old, false)
         }
         current = tab
         handler.removeCallbacks(autosaveRunnable)
         handler.removeCallbacks(highlightRunnable)
         highlightGen.incrementAndGet()
         b.toolbar.title = tab?.file?.name ?: "Code Editor"
+        b.toolbar.subtitle = if (tab != null && tab.readOnly) "Mode baca-saja" else null
         updateRunVisibility()
         if (tab == null) {
             b.editor.visibility = View.GONE
@@ -330,12 +406,14 @@ class MainActivity : AppCompatActivity() {
         }
         b.emptyView.visibility = View.GONE
         b.editor.visibility = View.VISIBLE
-        b.symbolScroll.visibility = View.VISIBLE
+        b.symbolScroll.visibility = if (tab.readOnly) View.GONE else View.VISIBLE
+        b.editor.setShowSoftInputOnFocus(!tab.readOnly)
         loading = true
         b.editor.setText(tab.text)
+        b.editor.scrollTo(0, 0)
         loading = false
-        if (tab.text.length > highlightMax) toast("File besar: syntax highlight dimatikan")
-        highlight()
+        Highlighter.clear(b.editor.text)
+        scheduleHighlight(60)
     }
 
     private fun updateRunVisibility() {
@@ -345,19 +423,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateTabTitle(tab: EditorTab) {
-        tab.view?.tabTitle?.text = (if (tab.modified) "● " else "") + tab.file.name
+        val prefix = if (tab.readOnly) "🔒 " else if (tab.modified) "● " else ""
+        tab.view?.tabTitle?.text = prefix + tab.file.name
     }
 
     private fun closeTab(tab: EditorTab) {
-        if (tab === current) tab.text = b.editor.text.toString()
+        if (tab === current && !tab.readOnly) tab.text = b.editor.text.toString()
         if (tab.modified && autosave) {
-            if (save(tab)) doClose(tab)
+            if (saveSync(tab)) doClose(tab)
         } else if (tab.modified) {
             MaterialAlertDialogBuilder(this)
                 .setTitle("Simpan perubahan?")
                 .setMessage(tab.file.name)
                 .setPositiveButton("Simpan") { _, _ ->
-                    if (save(tab)) doClose(tab)
+                    if (saveSync(tab)) doClose(tab)
                 }
                 .setNegativeButton("Buang") { _, _ -> doClose(tab) }
                 .setNeutralButton("Batal", null)
@@ -373,14 +452,51 @@ class MainActivity : AppCompatActivity() {
         if (tabs.isEmpty()) showTab(null)
     }
 
-    private fun save(tab: EditorTab): Boolean {
+    // ---------- Simpan ----------
+
+    /** Simpan di background; urutan tulis dijaga oleh satu thread. */
+    private fun saveAsync(tab: EditorTab, announce: Boolean) {
+        if (tab.readOnly) return
         if (tab === current) tab.text = b.editor.text.toString()
+        val text = TextFolder.unfold(tab.text, tab.blobs)
+        val v = tab.version
+        val file = tab.file
+        ioExecutor.execute {
+            val ok = try {
+                file.writeText(text)
+                true
+            } catch (e: Throwable) {
+                false
+            }
+            runOnUiThread {
+                if (ok) {
+                    if (tab.version == v) {
+                        tab.modified = false
+                        updateTabTitle(tab)
+                    }
+                    if (announce) toast("Tersimpan")
+                } else {
+                    toast("Gagal menyimpan ${file.name}")
+                }
+            }
+        }
+    }
+
+    /** Simpan langsung (untuk tutup tab / keluar app). Menunggu antrean tulis sebelumnya selesai dulu. */
+    private fun saveSync(tab: EditorTab): Boolean {
+        if (tab.readOnly) return true
+        if (tab === current) tab.text = b.editor.text.toString()
+        try {
+            ioExecutor.submit(Runnable { }).get()
+        } catch (e: Exception) {
+            // abaikan
+        }
         return try {
-            tab.file.writeText(tab.text)
+            tab.file.writeText(TextFolder.unfold(tab.text, tab.blobs))
             tab.modified = false
             updateTabTitle(tab)
             true
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             toast("Gagal menyimpan: ${e.message}")
             false
         }
@@ -388,26 +504,50 @@ class MainActivity : AppCompatActivity() {
 
     private fun saveAll() {
         for (t in tabs.toList()) {
-            if (t.modified || t === current) {
-                if (t === current) t.text = b.editor.text.toString()
-                if (t.modified) save(t)
-            }
+            if (t.modified) saveSync(t)
         }
+    }
+
+    // ---------- Syntax highlight (hanya area yang terlihat) ----------
+
+    private fun scheduleHighlight(delayMs: Long) {
+        handler.removeCallbacks(highlightRunnable)
+        handler.postDelayed(highlightRunnable, delayMs)
     }
 
     private fun highlight() {
         val t = current ?: return
+        val ed = b.editor
+        if (t.readOnly) {
+            Highlighter.clear(ed.text)
+            return
+        }
+        val l = ed.layout
+        if (l == null || l.lineCount == 0) {
+            if (ed.visibility == View.VISIBLE) scheduleHighlight(120)
+            return
+        }
         val gen = highlightGen.incrementAndGet()
-        val e = b.editor.text
-        if (e.length > highlightMax) {
-            Highlighter.clear(e)
+        val top = ed.scrollY
+        val bottom = top + ed.height
+        val lines = l.lineCount
+        val first = maxOf(l.getLineForVertical(top) - CONTEXT_LINES, 0)
+        val last = minOf(l.getLineForVertical(bottom) + CONTEXT_LINES, lines - 1)
+        val ws = l.getLineStart(first)
+        val we = minOf(l.getLineEnd(last), ed.text.length)
+        if (we <= ws || we - ws > MAX_WINDOW_CHARS) {
+            Highlighter.clear(ed.text)
             return
         }
         val ext = t.file.extension.lowercase()
-        val text = e.toString()
+        val chunk = ed.text.subSequence(ws, we).toString()
         highlightExecutor.execute {
-            val spans = Highlighter.compute(text, ext) { highlightGen.get() != gen }
+            val spans = Highlighter.compute(chunk, ext) { highlightGen.get() != gen }
             if (spans != null) {
+                for (s in spans) {
+                    s[0] += ws
+                    s[1] += ws
+                }
                 runOnUiThread {
                     if (!isFinishing && gen == highlightGen.get()) {
                         Highlighter.applySpans(b.editor.text, spans)
@@ -517,6 +657,7 @@ class MainActivity : AppCompatActivity() {
             toast("Sudah ada")
             return
         }
+        saveAll()
         if (!file.renameTo(target)) {
             toast("Gagal mengganti nama")
             return
@@ -531,7 +672,7 @@ class MainActivity : AppCompatActivity() {
         if (current != null) {
             b.toolbar.title = current?.file?.name
             updateRunVisibility()
-            highlight()
+            scheduleHighlight(60)
         }
         adapter.refresh()
     }
@@ -579,7 +720,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun insertText(text: String) {
-        if (current == null) return
+        val t = current ?: return
+        if (t.readOnly) return
         val e = b.editor.text
         val a = maxOf(b.editor.selectionStart, 0)
         val z = maxOf(b.editor.selectionEnd, 0)

@@ -19,7 +19,7 @@ object Highlighter {
     private val FUNC = 0xFF89B4FA.toInt()
     private val VAR = 0xFFF5C2E7.toInt()
 
-    private const val MAX_SPANS = 10000
+    private const val MAX_SPANS = 2500
 
     private class Rule(val regex: Regex, val colors: IntArray)
 
