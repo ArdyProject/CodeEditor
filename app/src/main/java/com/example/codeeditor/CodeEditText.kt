@@ -3,6 +3,7 @@ package com.example.codeeditor
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.text.Editable
 import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.MotionEvent
@@ -58,6 +59,10 @@ class CodeEditText @JvmOverloads constructor(
         gutterPaint.typeface = android.graphics.Typeface.MONOSPACE
         gutterBgPaint.color = 0xFF181825.toInt()
     }
+
+    // AppCompatEditText mengembalikan Editable? — kita paksa non-null agar kode lain tidak perlu "!!"
+    override fun getText(): Editable =
+        super.getText() ?: Editable.Factory.getInstance().newEditable("")
 
     fun setTextSizePx(px: Float) {
         setTextSize(TypedValue.COMPLEX_UNIT_PX, px)
