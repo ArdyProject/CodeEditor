@@ -31,6 +31,7 @@ class PreviewPanel(private val ctx: Context, private val v: ViewPreviewPanelBind
 
     private var root: File? = null
     private var errorCount = 0
+    @Volatile
     private var modeIdx = 0
     private val modes = listOf(
         Pair("Penuh", 0), Pair("HP 360", 360), Pair("Tablet 768", 768), Pair("PC 1280", 1280)
@@ -58,9 +59,6 @@ class PreviewPanel(private val ctx: Context, private val v: ViewPreviewPanelBind
         v.panelDevice.setOnClickListener {
             modeIdx = (modeIdx + 1) % modes.size
             applyDevice()
-        }
-        v.webContainer.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
-            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) applyDevice()
         }
         updateConsoleTitle()
 
@@ -142,33 +140,32 @@ class PreviewPanel(private val ctx: Context, private val v: ViewPreviewPanelBind
         v.webView.destroy()
     }
 
-    /** Simulasi lebar layar: WebView dibuat selebar N dp lalu diperkecil agar muat di panel. */
+    private fun deviceWidthDp(): Int = modes[modeIdx].second
+
+    /**
+     * Simulasi lebar layar tanpa mengubah ukuran/skala WebView (skala lewat View membuat sebagian
+     * halaman tidak tergambar). Sebagai gantinya, tag <meta viewport width=N> disisipkan saat
+     * file HTML disajikan, dan WebView memperkecil halaman sendiri agar muat.
+     */
     private fun applyDevice() {
-        val c = v.webContainer
-        val cw = c.width
-        val ch = c.height
-        if (cw <= 0 || ch <= 0) return
-        val mode = modes[modeIdx]
-        v.panelDevice.text = mode.first
-        val lp = v.webView.layoutParams as FrameLayout.LayoutParams
-        if (mode.second == 0) {
-            lp.width = FrameLayout.LayoutParams.MATCH_PARENT
-            lp.height = FrameLayout.LayoutParams.MATCH_PARENT
-            v.webView.scaleX = 1f
-            v.webView.scaleY = 1f
-            v.webView.translationX = 0f
-        } else {
-            val targetW = (mode.second * ctx.resources.displayMetrics.density).toInt()
-            val s = minOf(1f, cw.toFloat() / targetW)
-            lp.width = targetW
-            lp.height = (ch / s).toInt()
-            v.webView.pivotX = 0f
-            v.webView.pivotY = 0f
-            v.webView.scaleX = s
-            v.webView.scaleY = s
-            v.webView.translationX = (cw - targetW * s) / 2f
+        val dp = deviceWidthDp()
+        v.panelDevice.text = modes[modeIdx].first
+        v.webView.settings.useWideViewPort = dp > 0
+        v.webView.settings.loadWithOverviewMode = dp > 0
+        if (currentPath != null) v.webView.reload()
+    }
+
+    private fun injectViewport(html: String, dp: Int): String {
+        val meta = "<meta name=\"viewport\" content=\"width=$dp\">"
+        val head = html.indexOf("</head>", ignoreCase = true)
+        if (head >= 0) return html.substring(0, head) + meta + html.substring(head)
+        val body = html.indexOf("<body", ignoreCase = true)
+        if (body >= 0) return html.substring(0, body) + meta + html.substring(body)
+        if (html.trimStart().startsWith("<!doctype", ignoreCase = true)) {
+            val gt = html.indexOf('>')
+            if (gt >= 0) return html.substring(0, gt + 1) + meta + html.substring(gt + 1)
         }
-        v.webView.layoutParams = lp
+        return meta + html
     }
 
     // ---------- Console ----------
@@ -225,7 +222,17 @@ class PreviewPanel(private val ctx: Context, private val v: ViewPreviewPanelBind
         if (f.isDirectory) f = File(f, "index.html")
         if (!f.isFile) return notFound()
 
-        val mime = mimeFor(f.extension.lowercase())
+        val ext = f.extension.lowercase()
+        val mime = mimeFor(ext)
+        val dp = deviceWidthDp()
+        if (dp > 0 && (ext == "html" || ext == "htm")) {
+            return try {
+                val bytes = injectViewport(f.readText(), dp).toByteArray()
+                WebResourceResponse(mime, "UTF-8", ByteArrayInputStream(bytes))
+            } catch (e: Exception) {
+                notFound()
+            }
+        }
         val isText = mime.startsWith("text/") || mime.contains("javascript") || mime.contains("json") || mime.contains("xml")
         return try {
             WebResourceResponse(mime, if (isText) "UTF-8" else null, FileInputStream(f))
