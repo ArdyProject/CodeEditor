@@ -275,6 +275,7 @@ class MainActivity : AppCompatActivity() {
             R.id.action_save -> current?.let { saveAsync(it, true) }
             R.id.action_run -> runCurrent()
             R.id.action_find -> toggleFind()
+            R.id.action_format -> formatCurrent()
             R.id.action_save_all -> saveAll()
             R.id.action_autosave -> {
                 autosave = toggleItem(item, "autosave", autosave)
@@ -911,6 +912,44 @@ class MainActivity : AppCompatActivity() {
         matchEnd = -1
         b.findCount.text = "0"
         toast("$count diganti")
+    }
+
+    // ---------- Format kode ----------
+
+    private fun formatCurrent() {
+        val t = current
+        if (t == null) {
+            toast("Buka file dulu")
+            return
+        }
+        if (t.readOnly) {
+            toast("File ini baca-saja")
+            return
+        }
+        val ext = t.file.extension.lowercase()
+        if (!Formatter.supports(ext)) {
+            toast("Format mendukung HTML, CSS, JS, TS, dan JSON")
+            return
+        }
+        val e = b.editor.text
+        if (e.length > 300_000) {
+            toast("File terlalu besar untuk diformat")
+            return
+        }
+        val old = e.toString()
+        val res = Formatter.format(ext, old)
+        if (res == null) {
+            toast("Gagal memformat: struktur file tidak valid")
+            return
+        }
+        if (res == old) {
+            toast("Sudah rapi")
+            return
+        }
+        val newPos = Formatter.mapCursor(old, res, maxOf(b.editor.selectionStart, 0))
+        replaceProgrammatic(0, e.length, res)
+        b.editor.setSelection(newPos.coerceIn(0, b.editor.length()))
+        toast("Dirapikan")
     }
 
     // ---------- Autocomplete & Emmet ----------

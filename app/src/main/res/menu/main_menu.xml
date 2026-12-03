@@ -27,6 +27,10 @@
         android:title="Cari dan ganti"
         app:showAsAction="ifRoom" />
     <item
+        android:id="@+id/action_format"
+        android:title="Format kode"
+        app:showAsAction="never" />
+    <item
         android:id="@+id/action_save_all"
         android:title="Simpan semua"
         app:showAsAction="never" />

@@ -14,6 +14,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import android.widget.TextView
 import com.example.codeeditor.databinding.ViewPreviewPanelBinding
 import java.io.ByteArrayInputStream
@@ -30,6 +31,10 @@ class PreviewPanel(private val ctx: Context, private val v: ViewPreviewPanelBind
 
     private var root: File? = null
     private var errorCount = 0
+    private var modeIdx = 0
+    private val modes = listOf(
+        Pair("Penuh", 0), Pair("HP 360", 360), Pair("Tablet 768", 768), Pair("PC 1280", 1280)
+    )
 
     var currentPath: String? = null
         private set
@@ -50,6 +55,13 @@ class PreviewPanel(private val ctx: Context, private val v: ViewPreviewPanelBind
         v.panelClose.setOnClickListener { onClose?.invoke() }
         v.consoleClose.setOnClickListener { v.consolePanel.visibility = View.GONE }
         v.consoleClear.setOnClickListener { clearLogs() }
+        v.panelDevice.setOnClickListener {
+            modeIdx = (modeIdx + 1) % modes.size
+            applyDevice()
+        }
+        v.webContainer.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) applyDevice()
+        }
         updateConsoleTitle()
 
         WebView.setWebContentsDebuggingEnabled(true)
@@ -128,6 +140,35 @@ class PreviewPanel(private val ctx: Context, private val v: ViewPreviewPanelBind
 
     fun destroy() {
         v.webView.destroy()
+    }
+
+    /** Simulasi lebar layar: WebView dibuat selebar N dp lalu diperkecil agar muat di panel. */
+    private fun applyDevice() {
+        val c = v.webContainer
+        val cw = c.width
+        val ch = c.height
+        if (cw <= 0 || ch <= 0) return
+        val mode = modes[modeIdx]
+        v.panelDevice.text = mode.first
+        val lp = v.webView.layoutParams as FrameLayout.LayoutParams
+        if (mode.second == 0) {
+            lp.width = FrameLayout.LayoutParams.MATCH_PARENT
+            lp.height = FrameLayout.LayoutParams.MATCH_PARENT
+            v.webView.scaleX = 1f
+            v.webView.scaleY = 1f
+            v.webView.translationX = 0f
+        } else {
+            val targetW = (mode.second * ctx.resources.displayMetrics.density).toInt()
+            val s = minOf(1f, cw.toFloat() / targetW)
+            lp.width = targetW
+            lp.height = (ch / s).toInt()
+            v.webView.pivotX = 0f
+            v.webView.pivotY = 0f
+            v.webView.scaleX = s
+            v.webView.scaleY = s
+            v.webView.translationX = (cw - targetW * s) / 2f
+        }
+        v.webView.layoutParams = lp
     }
 
     // ---------- Console ----------
